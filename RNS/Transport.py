@@ -89,6 +89,13 @@ class Transport:
     LINK_TIMEOUT                = RNS.Link.STALE_TIME * 1.25
     REVERSE_TIMEOUT             = 8*60         # Reverse table entries are removed after 8 minutes
     DESTINATION_TIMEOUT         = 60*60*24*7   # Destination table entries are removed if unused for one week
+
+    NEIGHBOR_SUSPICION_WINDOW   = 60           # Window for evaluating per-neighbor proof return activity
+    NEIGHBOR_SUSPICION_MIN_PKTS = 5            # Minimum packets forwarded through a neighbor before suspicion can fire
+    NEIGHBOR_PROBE_RATELIMIT    = 60           # Minimum interval between probes to the same neighbor
+    NEIGHBOR_PROBE_TIMEOUT      = 15           # Probe response timeout before declaring asymmetry
+    NEIGHBOR_PROBE_PAYLOAD_SIZE = 16           # Probe packet payload size (matches rnprobe default)
+
     UNUSED_DESTINATION_LINGER   = 6*60         # Linger time for pathless and never used destinations
     TUNNEL_TIMEOUT              = 60*60*8      # Tunnel table entries are removed if unused for eight hours
     TUNNEL_PATH_TIMEOUT         = 60*60*8      # Tunnel path table entries are removed if unused for eight hours
@@ -120,6 +127,7 @@ class Transport:
     announce_rate_table         = {}           # A table for keeping track of announce rates
     path_requests               = {}           # A table for storing path request timestamps
     path_states                 = {}           # A table for keeping track of path states
+    neighbor_stats              = {}           # Per direct-neighbor packet/proof activity stats
     blackholed_identities       = {}           # A table for keeping track of blackholed identities
     
     discovery_path_requests     = {}           # A table for keeping track of path requests on behalf of other nodes
@@ -146,6 +154,7 @@ class Transport:
     path_requests_lock          = Lock()
     pending_local_prs_lock      = Lock()
     path_states_lock            = Lock()
+    neighbor_stats_lock         = Lock()
     jobs_lock                   = Lock()
     cache_clean_lock            = Lock()
     persist_lock                = Lock()
@@ -931,6 +940,21 @@ class Transport:
                         if i == 1: RNS.log("Removed "+str(i)+" path state entry", RNS.LOG_EXTREME) if RNS.sl(RNS.LOG_EXTREME) else None
                         else: RNS.log("Removed "+str(i)+" path state entries", RNS.LOG_EXTREME) if RNS.sl(RNS.LOG_EXTREME) else None
 
+                    stale_neighbor_stats = []
+                    now = time.time()
+                    stats_idle_cutoff = 2 * Transport.NEIGHBOR_SUSPICION_WINDOW
+                    with Transport.neighbor_stats_lock:
+                        for neighbor_hash, entry in Transport.neighbor_stats.items():
+                            if entry[IDX_NS_PENDING_PROBE] != None: continue
+                            if entry[IDX_NS_LAST_PKT_AT] == 0: continue
+                            if (now - entry[IDX_NS_LAST_PKT_AT]) > stats_idle_cutoff:
+                                stale_neighbor_stats.append(neighbor_hash)
+                        for neighbor_hash in stale_neighbor_stats:
+                            Transport.neighbor_stats.pop(neighbor_hash, None)
+
+                    if RNS.Reticulum.transport_enabled() and RNS.Reticulum.neighbor_probing_enabled():
+                        Transport._scan_neighbor_suspicion()
+
                     Transport.tables_last_culled = time.time()
 
                 # Run interface-related jobs
@@ -1628,9 +1652,11 @@ class Transport:
                                 # Entry format is
                                 reverse_entry = [ packet.receiving_interface,   # 0: Received on interface
                                                   outbound_interface,           # 1: Outbound interface
-                                                  time.time() ]                 # 2: Timestamp
+                                                  time.time(),                  # 2: Timestamp
+                                                  next_hop ]                    # 3: Next-hop identity hash
 
                                 with Transport.reverse_table_lock: Transport.reverse_table[packet.getTruncatedHash()] = reverse_entry
+                                Transport._record_neighbor_packet(next_hop)
 
                             Transport.transmit(outbound_interface, new_raw)
                             with Transport.path_table_lock: Transport.path_table[packet.destination_hash][IDX_PT_TIMESTAMP] = time.time()
@@ -2261,6 +2287,8 @@ class Transport:
                             new_raw += struct.pack("!B", packet.hops)
                             new_raw += packet.raw[2:]
                             Transport.transmit(reverse_entry[IDX_RT_RCVD_IF], new_raw)
+                            if len(reverse_entry) > IDX_RT_NEXT_HOP:
+                                Transport._record_neighbor_proof(reverse_entry[IDX_RT_NEXT_HOP])
                         else:
                             RNS.log("Proof received on wrong interface, not transporting it.", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
 
@@ -2714,8 +2742,155 @@ class Transport:
                 Transport.path_table[destination_hash][IDX_PT_TIMESTAMP] = 0
                 Transport.tables_last_culled = 0
                 return True
-            
+
             else: return False
+
+    @staticmethod
+    def _new_neighbor_stats_entry():
+        return [0, 0, 0, 0, 0, None]
+
+    @staticmethod
+    def _record_neighbor_packet(next_hop_hash):
+        if next_hop_hash == None: return
+        now = time.time()
+        with Transport.neighbor_stats_lock:
+            entry = Transport.neighbor_stats.get(next_hop_hash)
+            if entry == None:
+                entry = Transport._new_neighbor_stats_entry()
+                Transport.neighbor_stats[next_hop_hash] = entry
+            entry[IDX_NS_PKTS_FWD]    += 1
+            entry[IDX_NS_LAST_PKT_AT]  = now
+
+    @staticmethod
+    def _record_neighbor_proof(next_hop_hash):
+        if next_hop_hash == None: return
+        now = time.time()
+        with Transport.neighbor_stats_lock:
+            entry = Transport.neighbor_stats.get(next_hop_hash)
+            if entry == None:
+                entry = Transport._new_neighbor_stats_entry()
+                Transport.neighbor_stats[next_hop_hash] = entry
+            entry[IDX_NS_PROOFS_RX]    += 1
+            entry[IDX_NS_LAST_PROOF_AT] = now
+
+    @staticmethod
+    def _resolve_neighbor_identity(next_hop_hash):
+        # First try a direct destination-hash recall (covers hops==0
+        # path table entries where IDX_PT_NEXT_HOP equals the
+        # destination's own hash).
+        identity = RNS.Identity.recall(next_hop_hash)
+        if identity != None: return identity
+        # Otherwise the next-hop value is a transport identity hash
+        # carried by relayed announces — search by identity hash.
+        return RNS.Identity.recall(next_hop_hash, from_identity_hash=True)
+
+    @staticmethod
+    def _dispatch_neighbor_probe(neighbor_hash):
+        try:
+            identity = Transport._resolve_neighbor_identity(neighbor_hash)
+            if identity == None:
+                RNS.log("Cannot probe neighbor "+RNS.prettyhexrep(neighbor_hash)+": identity unknown", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
+                return False
+
+            probe_dest_hash = RNS.Destination.hash(identity, Transport.APP_NAME, "probe")
+
+            with Transport.path_table_lock:
+                has_path = probe_dest_hash in Transport.path_table
+
+            if not has_path:
+                RNS.log("Probe destination for neighbor "+RNS.prettyhexrep(neighbor_hash)+" not in path table; relying on announce decay", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
+                if RNS.Reticulum.neighbor_probing_path_request_fallback_enabled():
+                    try:
+                        Transport.request_path(probe_dest_hash)
+                    except Exception as e:
+                        RNS.log("Could not issue path request fallback for probe destination: "+str(e), RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
+                return False
+
+            probe_destination = RNS.Destination(identity, RNS.Destination.OUT, RNS.Destination.SINGLE, Transport.APP_NAME, "probe")
+            probe = RNS.Packet(probe_destination, os.urandom(Transport.NEIGHBOR_PROBE_PAYLOAD_SIZE))
+            receipt = probe.send()
+            if receipt == False or receipt == None:
+                RNS.log("Failed to dispatch neighbor probe for "+RNS.prettyhexrep(neighbor_hash), RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
+                return False
+
+            receipt.set_timeout(Transport.NEIGHBOR_PROBE_TIMEOUT)
+            receipt.set_delivery_callback(lambda r, nh=neighbor_hash: Transport._neighbor_probe_delivered(r, nh))
+            receipt.set_timeout_callback(lambda r, nh=neighbor_hash: Transport._neighbor_probe_timed_out(r, nh))
+
+            now = time.time()
+            with Transport.neighbor_stats_lock:
+                entry = Transport.neighbor_stats.get(neighbor_hash)
+                if entry == None:
+                    entry = Transport._new_neighbor_stats_entry()
+                    Transport.neighbor_stats[neighbor_hash] = entry
+                entry[IDX_NS_LAST_PROBE_AT] = now
+                entry[IDX_NS_PENDING_PROBE] = receipt
+
+            RNS.log("Dispatched symmetry probe to neighbor "+RNS.prettyhexrep(neighbor_hash), RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
+            return True
+
+        except Exception as e:
+            RNS.log("Error while dispatching neighbor probe to "+RNS.prettyhexrep(neighbor_hash)+": "+str(e), RNS.LOG_ERROR)
+            return False
+
+    @staticmethod
+    def _neighbor_probe_delivered(receipt, neighbor_hash):
+        with Transport.neighbor_stats_lock:
+            entry = Transport.neighbor_stats.get(neighbor_hash)
+            if entry != None:
+                entry[IDX_NS_PENDING_PROBE] = None
+                entry[IDX_NS_PKTS_FWD]      = 0
+                entry[IDX_NS_PROOFS_RX]     = 0
+
+        affected = []
+        with Transport.path_table_lock:
+            for dest_hash, path_entry in Transport.path_table.items():
+                if path_entry[IDX_PT_NEXT_HOP] == neighbor_hash:
+                    affected.append(dest_hash)
+
+        for dest_hash in affected:
+            Transport.mark_path_responsive(dest_hash)
+
+        RNS.log("Symmetry probe to neighbor "+RNS.prettyhexrep(neighbor_hash)+" succeeded; reset "+str(len(affected))+" path(s)", RNS.LOG_DEBUG) if RNS.sl(RNS.LOG_DEBUG) else None
+
+    @staticmethod
+    def _neighbor_probe_timed_out(receipt, neighbor_hash):
+        with Transport.neighbor_stats_lock:
+            entry = Transport.neighbor_stats.get(neighbor_hash)
+            if entry != None:
+                entry[IDX_NS_PENDING_PROBE] = None
+
+        affected = []
+        with Transport.path_table_lock:
+            for dest_hash, path_entry in Transport.path_table.items():
+                if path_entry[IDX_PT_NEXT_HOP] == neighbor_hash:
+                    affected.append(dest_hash)
+
+        for dest_hash in affected:
+            Transport.mark_path_unresponsive(dest_hash)
+
+        RNS.log("Neighbor "+RNS.prettyhexrep(neighbor_hash)+" failed symmetry probe; demoted "+str(len(affected))+" path(s)", RNS.LOG_INFO) if RNS.sl(RNS.LOG_INFO) else None
+
+    @staticmethod
+    def _scan_neighbor_suspicion():
+        if not RNS.Reticulum.transport_enabled(): return
+        if not RNS.Reticulum.neighbor_probing_enabled(): return
+
+        now = time.time()
+        candidates = []
+        with Transport.neighbor_stats_lock:
+            for neighbor_hash, entry in Transport.neighbor_stats.items():
+                if entry[IDX_NS_PENDING_PROBE] != None: continue
+                if entry[IDX_NS_LAST_PKT_AT] == 0: continue
+                if (now - entry[IDX_NS_LAST_PKT_AT]) > Transport.NEIGHBOR_SUSPICION_WINDOW: continue
+                if entry[IDX_NS_PKTS_FWD] < Transport.NEIGHBOR_SUSPICION_MIN_PKTS: continue
+                if entry[IDX_NS_LAST_PROOF_AT] >= entry[IDX_NS_LAST_PKT_AT] - Transport.NEIGHBOR_SUSPICION_WINDOW:
+                    if entry[IDX_NS_PROOFS_RX] > 0: continue
+                if (now - entry[IDX_NS_LAST_PROBE_AT]) < Transport.NEIGHBOR_PROBE_RATELIMIT: continue
+                candidates.append(neighbor_hash)
+
+        for neighbor_hash in candidates:
+            Transport._dispatch_neighbor_probe(neighbor_hash)
 
     @staticmethod
     def mark_path_unresponsive(destination_hash):
@@ -3556,6 +3731,15 @@ IDX_PT_PACKET    = 6
 IDX_RT_RCVD_IF   = 0
 IDX_RT_OUTB_IF   = 1
 IDX_RT_TIMESTAMP = 2
+IDX_RT_NEXT_HOP  = 3
+
+# Transport.neighbor_stats entry indices
+IDX_NS_PKTS_FWD       = 0
+IDX_NS_PROOFS_RX      = 1
+IDX_NS_LAST_PKT_AT    = 2
+IDX_NS_LAST_PROOF_AT  = 3
+IDX_NS_LAST_PROBE_AT  = 4
+IDX_NS_PENDING_PROBE  = 5
 
 # Transport.announce_table entry indices
 IDX_AT_TIMESTAMP = 0

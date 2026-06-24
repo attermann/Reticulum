@@ -229,6 +229,30 @@ instance_name = default
 # respond_to_probes = No
 
 
+# When Transport is enabled, this node can passively monitor
+# proof return ratios per direct neighbor and, on anomaly,
+# issue a single probe to that neighbor's probe_destination
+# to confirm bidirectional reachability. On probe timeout,
+# all paths via that neighbor are marked unresponsive,
+# allowing replacement on the next fresh announce. This
+# detects asymmetric RF shadow failures that age-based
+# expiry alone cannot catch. The neighbor must have
+# respond_to_probes enabled for this to function. Enabled
+# by default when Transport is enabled.
+
+# neighbor_probing = Yes
+
+
+# When a suspect neighbor has not yet announced its
+# probe_destination (e.g. probes are disabled there, or
+# its announce has not arrived), this option allows the
+# local node to issue a path request for that neighbor's
+# probe destination as a fallback. Disabled by default
+# to avoid extra path-request traffic.
+
+# neighbor_probing_path_request_fallback = No
+
+
 # You can publish your local list of blackholed identities
 # for other transport instances to use for automatic,
 # network-wide blackhole management.

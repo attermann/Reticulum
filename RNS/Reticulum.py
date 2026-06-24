@@ -256,6 +256,8 @@ class Reticulum:
         Reticulum.__remote_management_enabled         = False
         Reticulum.__use_implicit_proof                = True
         Reticulum.__allow_probes                      = False
+        Reticulum.__neighbor_probing                  = True
+        Reticulum.__neighbor_probing_path_request_fallback = False
         Reticulum.__discovery_enabled                 = False
         Reticulum.__discover_interfaces               = False
         Reticulum.__autoconnect_discovered_interfaces = False
@@ -431,6 +433,8 @@ class Reticulum:
                     Reticulum.__transport_enabled = False
                     Reticulum.__remote_management_enabled = False
                     Reticulum.__allow_probes = False
+                    Reticulum.__neighbor_probing = False
+                    Reticulum.__neighbor_probing_path_request_fallback = False
                     RNS.log("Connected to locally available Reticulum instance via: "+str(interface), RNS.LOG_DEBUG)
                 except Exception as e:
                     RNS.log("Local shared instance appears to be running, but it could not be connected", RNS.LOG_ERROR)
@@ -545,7 +549,15 @@ class Reticulum:
                 if option == "respond_to_probes":
                     v = self.config["reticulum"].as_bool(option)
                     if v == True: Reticulum.__allow_probes = True
-                
+
+                if option == "neighbor_probing":
+                    v = self.config["reticulum"].as_bool(option)
+                    Reticulum.__neighbor_probing = v
+
+                if option == "neighbor_probing_path_request_fallback":
+                    v = self.config["reticulum"].as_bool(option)
+                    Reticulum.__neighbor_probing_path_request_fallback = v
+
                 if option == "force_shared_instance_bitrate":
                     v = self.config["reticulum"].as_int(option)
                     Reticulum._force_shared_instance_bitrate = v
@@ -1776,6 +1788,14 @@ class Reticulum:
     @staticmethod
     def probe_destination_enabled():
         return Reticulum.__allow_probes
+
+    @staticmethod
+    def neighbor_probing_enabled():
+        return Reticulum.__neighbor_probing
+
+    @staticmethod
+    def neighbor_probing_path_request_fallback_enabled():
+        return Reticulum.__neighbor_probing_path_request_fallback
 
     @staticmethod
     def required_discovery_value():
